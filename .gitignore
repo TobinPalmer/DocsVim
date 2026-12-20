@@ -3,3 +3,7 @@ dist
 .idea
 .DS_Store
 .env
+coverage
+test-results
+playwright-report
+performance-results.json

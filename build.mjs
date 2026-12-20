@@ -7,6 +7,8 @@ import eslint from 'esbuild-plugin-eslint'
 
 const production = process.argv.includes('--build')
 const watch = process.argv.includes('--watch')
+const firefox = process.argv.includes('--firefox')
+const outdir = firefox ? 'dist/firefox' : 'dist'
 
 const ctx = await esbuild.context({
   banner: { js: '//DocsVim - https://github.com/TobinPalmer/DocsVim' },
@@ -14,7 +16,7 @@ const ctx = await esbuild.context({
   bundle: true,
   entryPoints: ['./src/ts/main.ts'],
   logLevel: 'info',
-  outfile: 'dist/main.js',
+  outfile: `${outdir}/main.js`,
   sourcemap: !production,
   treeShaking: true,
   drop: production ? ['debugger', 'console'] : [],
@@ -26,12 +28,18 @@ const ctx = await esbuild.context({
     writeFiles(),
     copy({
       resolveFrom: 'cwd',
-      assets: { from: ['./manifest.json'], to: ['./dist/manifest.json'] },
-      watch: true,
+      assets: { from: [firefox ? './manifest.firefox.json' : './manifest.json'], to: [`./${outdir}/manifest.json`] },
+      watch,
     }),
   ],
 })
 
 if (watch) {
   await ctx.watch()
+} else {
+  try {
+    await ctx.rebuild()
+  } finally {
+    await ctx.dispose()
+  }
 }

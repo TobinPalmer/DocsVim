@@ -1,200 +1,137 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { Keys } from '../input/FormatKey'
 import { VIM } from '../main'
-import { type KeyboardOpts, SpecialRegisters, VimBreakCodes, VimMode } from '../types/vimTypes'
+import { type KeyboardOpts, SpecialRegisters, VimMode } from '../types/vimTypes'
 import Command from './Command'
 import { COMMAND_MAP } from './commandMap'
+import DocsInteractions from '../docs/DocsInteractions'
 
-interface CommandMap {
-  [key: string]: CommandMap | (() => void)
-}
+type Binding = (opts: KeyboardOpts & { repeat?: number }) => any
 
-interface VimBreakCodesReturnType {
-  code: VimBreakCodes
-  required: number
-}
-
-export type needsAfterKeys = Partial<{
-  status: boolean
-  requiredKeys: number
-}>
-
-// Checks if a variable is a function
-const isFunction = (fun: unknown): fun is (...args: any[]) => void => typeof fun === 'function'
-
+/** Resolves one binding at a time; target characters never execute the prefix twice. */
 export default class Motion {
-  /** Keys that have been pressed in a sequence until a motion is found */
-  private _afterKeys: { key: keyof Keys; opts: KeyboardOpts }[] = []
-  private _currentKeys: { key: keyof Keys; opts: KeyboardOpts }[] = []
-  private _repeat = ''
-  private _needsAfterKeys: needsAfterKeys = { status: false, requiredKeys: 0 }
-  private _originalOpts: KeyboardOpts = {}
-  private readonly map: { [k: string]: any } = {}
-
-  private _statusString: string[] = []
+  private keys: string[] = []
+  private count = ''
+  private operatorCount = 1
+  private originalOpts: KeyboardOpts = {}
+  private pending: { binding: Binding; required: number; targets: { key: keyof Keys; opts: KeyboardOpts }[] } | null =
+    null
+  private command = ''
+  private status = ''
 
   public get statusString() {
-    return this._statusString.join('')
+    return this.status
   }
-
-  private _commandKeys: string[] = []
 
   public get commandKeys() {
-    if (this._commandKeys.length === 0) return ''
-
-    return this._commandKeys.join('')
+    return this.command
   }
 
-  /** Feed a key to the Motion class */
-  // eslint-disable-next-line complexity,max-statements
-  public feedkey(originalKey: keyof Keys, opts: KeyboardOpts = {}): boolean {
-    if (originalKey === ':') {
+  public reset() {
+    this.keys = []
+    this.count = ''
+    this.operatorCount = 1
+    this.originalOpts = {}
+    this.pending = null
+    this.command = ''
+    this.status = ''
+  }
+
+  // The dispatch branches are covered by the binding inventory and mode matrix.
+  // eslint-disable-next-line complexity
+  public feedkey(key: string, opts: KeyboardOpts = {}): boolean {
+    if (['Shift', 'Control', 'Alt', 'Meta', 'Dead', 'Process', 'Unidentified'].includes(key)) return false
+    if (opts.ctrlKey || opts.metaKey || opts.altKey) return false
+    if (key === 'Escape' || key === 'escape') {
+      if ([VimMode.VISUAL, VimMode.VISUAL_LINE].includes(VIM.Vim.mode)) DocsInteractions.stopSelecting()
+      this.reset()
+      VIM.Vim.mode = VimMode.NORMAL
+      return true
+    }
+    if (VIM.Vim.mode === VimMode.INSERT) return false
+    if (VIM.Vim.mode === VimMode.COMMAND) return this.commandKey(key)
+
+    this.status += key
+    if (this.pending !== null) {
+      this.pending.targets.push({ key: key as keyof Keys, opts })
+      if (this.pending.targets.length === this.pending.required) {
+        this.execute(this.pending.binding, { ...this.originalOpts, afterKeys: this.pending.targets })
+      } else VIM.Statusline.update()
+      return true
+    }
+    if (key === ':' && this.keys.length === 0) {
+      this.command = ':'
       VIM.Vim.mode = VimMode.COMMAND
-      this._commandKeys.push(':')
-      return false
+      return true
     }
-    if (VIM.Vim.mode === VimMode.COMMAND) {
-      if (originalKey === 'Enter') {
-        VIM.Vim.mode = VimMode.NORMAL
-        const command = new Command(this.commandKeys)
-        command.run()
-        this._resetState()
-        return false
-      }
-      if (originalKey === 'Escape') {
-        VIM.Vim.mode = VimMode.NORMAL
-        this._resetState()
-        return false
-      }
-      if (originalKey === 'Backspace') {
-        this._commandKeys.pop()
-        VIM.Statusline.update()
-        return false
-      }
-      this._commandKeys.push(originalKey)
+    if (/^\d$/.test(key) && (key !== '0' || this.count !== '')) {
+      this.count = String(Math.min(Number(this.count + key), VIM.VARIABLES.EXCESSIVE_REPEAT))
       VIM.Statusline.update()
-      return false
+      return true
     }
-    if (this._shouldRepeat(originalKey)) {
-      this._repeat += originalKey
-      this._statusString.push(originalKey)
+
+    if (this.keys.length === 0) this.originalOpts = opts
+    const aliases: Record<string, string> = {
+      ArrowLeft: 'h',
+      ArrowDown: 'j',
+      ArrowUp: 'k',
+      ArrowRight: 'l',
+      Home: '0',
+      End: '$',
+    }
+    this.keys.push(aliases[key] ?? key)
+    let node: any = COMMAND_MAP[VIM.Vim.mode]
+    for (const part of this.keys) {
+      const alias = { '.': 'dot', '@': 'at', ',': 'comma' }[part]
+      node = node?.[alias ?? part] ?? node?.[part.toLowerCase()]
+    }
+    if (typeof node === 'function') this.execute(node, this.originalOpts)
+    else if (node && typeof node === 'object') {
+      if (this.count !== '') {
+        this.operatorCount *= Number(this.count)
+        this.count = ''
+      }
       VIM.Statusline.update()
-      return false
+    } else {
+      this.reset()
+      VIM.Statusline.update()
     }
-
-    this._currentKeys.push({ key: originalKey, opts })
-    this._statusString.push(originalKey)
-    VIM.Statusline.update()
-
-    let currentObject: CommandMap = COMMAND_MAP[VIM.Vim.mode]
-
-    // Loop through all the keys
-    for (const currentKey of this._currentKeys) {
-      // If the currentObject[key] is a function, call it with the opts
-      if (isFunction(currentObject[currentKey.key.toLowerCase()])) {
-        const keyString = this._currentKeys.map((key) => key.key).join('')
-        const repeat = parseInt(this._repeat, 10) || 1
-
-        const func = (
-          currentObject[currentKey.key.toLowerCase()] as unknown as (
-            options: KeyboardOpts & { repeat?: number },
-          ) => (...args: any[]) => void
-        )({ ...opts, repeat })
-
-        if (keyString !== 'dot') {
-          VIM.VimBuffer.addToBuffer({
-            buffer: SpecialRegisters.LAST_COMMAND_KEYS,
-            value: { key: keyString, opts },
-          })
-        }
-
-        // VIM.VimBuffer.addToBuffer({
-        //   buffer: SpecialRegisters.LAST_COMMAND_KEYS,
-        //   value: { key: nextCommand.params[0], opts: nextCommand.params[1] },
-        // })
-
-        // Clicked a key that requires keys after, ex f requires a target like fa to jump to a
-        if (this._functionReturnsBreakCode(func) && this._needsAfterKeys.status === true) {
-          this._afterKeys.push({ opts, key: originalKey })
-          if (this._afterKeys.length === func.required) {
-            ;(
-              currentObject[currentKey.key.toLowerCase()] as unknown as (
-                options: KeyboardOpts & { repeat?: number },
-              ) => (...args: any[]) => void
-            )({ ...this._originalOpts, afterKeys: this._afterKeys, repeat })
-            this._resetState()
-            return true
-          }
-          return false
-        }
-
-        // Has pressed a key which requires after keys and is now waiting for the next keys
-        if (this._functionReturnsBreakCode(func) && this._needsAfterKeys.status === false) {
-          this._originalOpts = opts
-          this._needsAfterKeys = { status: true, requiredKeys: func.required }
-          return false
-        }
-        // If the function is called but doesn't return a break code, reset the state
-        if (!this._functionReturnsBreakCode(func)) this._resetState()
-      }
-
-      // If the currentObject[key] is undefined, then we need to reset the state
-      if (typeof currentObject[currentKey.key.toLowerCase()] === 'undefined') {
-        this._resetState()
-        currentObject = COMMAND_MAP
-        return false
-      }
-      currentObject = currentObject[currentKey.key] as CommandMap
-    }
-
     return true
   }
 
-  /**
-   * Detects if a key should repeat.
-   */
-  private _shouldRepeat(key: string) {
-    if (this._currentKeys.length === 0 && /[0-9]/.exec(key)) {
-      return !(this._repeat === '' && key === '0')
+  private execute(binding: Binding, opts: KeyboardOpts) {
+    const repeat = Math.min(this.operatorCount * (Number(this.count) || 1), VIM.VARIABLES.EXCESSIVE_REPEAT)
+    const result = binding({ ...opts, repeat })
+    if (result && typeof result === 'object' && 'required' in result && !opts.afterKeys) {
+      this.pending = { binding, required: result.required, targets: [] }
+      VIM.Statusline.update()
+      return
     }
-    return false
+    const key = this.keys.join('')
+    if (/^[cdxpsor]/i.test(key) || key.startsWith('ys')) {
+      VIM.VimBuffer.addToBuffer({
+        buffer: SpecialRegisters.LAST_COMMAND_KEYS,
+        value: { key, opts: { ...opts, repeat } },
+      })
+    }
+    this.reset()
+    VIM.Statusline.update()
   }
 
-  /**
-   * Reset the state of the Motion class
-   */
-  private _resetState() {
-    this._currentKeys = []
-    this._afterKeys = []
-    this._needsAfterKeys = { status: false, requiredKeys: 0 }
-    this._repeat = ''
-    this._statusString = []
-    this._commandKeys = []
-  }
-
-  /**
-   * Checks if a function returns a break code
-   * Functions like `f` return a break code because they need characters after them
-   */
-  private _functionReturnsBreakCode(func: any): func is VimBreakCodesReturnType {
-    if (typeof func === 'undefined') return false
-    if (this.map[func.code] === true) return true
-
-    // Checks if the functions' return type contains { code: string, required: number}
-    const codeInFunc = (testFunction: any): testFunction is VimBreakCodesReturnType => {
-      if (typeof testFunction === 'undefined' || testFunction === null) return false
-      if (
-        'code' in testFunction &&
-        'required' in testFunction &&
-        typeof testFunction.code === 'string' &&
-        typeof testFunction.required === 'number'
-      ) {
-        this.map[testFunction.code] = true
-        return true
+  private commandKey(key: string) {
+    if (key === 'Enter') {
+      const command = new Command(this.command)
+      this.reset()
+      VIM.Vim.mode = VimMode.NORMAL
+      command.run()
+    } else if (key === 'Backspace') {
+      this.command = this.command.slice(0, -1)
+      if (this.command === '') {
+        this.reset()
+        VIM.Vim.mode = VimMode.NORMAL
       }
-      return false
-    }
-
-    return codeInFunc(func) && Object.values(VimBreakCodes).includes(func.code)
+    } else if (key.length === 1) this.command += key
+    VIM.Statusline.update()
+    return true
   }
 }

@@ -21,6 +21,12 @@ export const COMMAND_MAP = Object.freeze({
     },
   },
   VISUAL_LINE: {
+    d() {
+      COMMAND_MAP.VISUAL.d()
+    },
+    y() {
+      COMMAND_MAP.VISUAL.y()
+    },
     escape() {
       VIM.Vim.mode = VimMode.NORMAL
       DocsInteractions.stopSelecting()
@@ -47,9 +53,6 @@ export const COMMAND_MAP = Object.freeze({
     },
   },
   VISUAL: {
-    r(opts: KeyboardCommand = {}) {
-      if (opts.metaKey) location.reload()
-    },
     escape() {
       VIM.Vim.mode = VimMode.NORMAL
       DocsInteractions.stopSelecting()
@@ -76,12 +79,10 @@ export const COMMAND_MAP = Object.freeze({
       })
     },
     y() {
-      VIM.Register.copyText({ fullLine: false }).then(() => {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.stopSelecting,
-          params: [],
-        })
-      })
+      const fullLine = VIM.Vim.mode === VimMode.VISUAL_LINE
+      VIM.CommandQueue.add({ func: VIM.Register.copyText, params: { fullLine } })
+      VIM.CommandQueue.add({ func: DocsInteractions.stopSelecting, params: [] })
+      VIM.Vim.mode = VimMode.NORMAL
     },
     w() {
       VIM.CommandQueue.add({
@@ -127,13 +128,14 @@ export const COMMAND_MAP = Object.freeze({
   },
   NORMAL: {
     dot(opts: KeyboardCommand = {}) {
-      const command = VIM.VimBuffer.buffer.get('LAST_COMMAND_KEYS' as SpecialRegisters) as LAST_COMMAND_KEYS
+      const command = VIM.VimBuffer.buffer.get(SpecialRegisters.LAST_COMMAND_KEYS) as LAST_COMMAND_KEYS
+      if (!command) return
       const keys = command.key.split('')
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let commandFn: Record<string, any> = COMMAND_MAP.NORMAL
       for (let i = 0; i < keys.length; i++) {
-        commandFn = commandFn[keys[i] as keyof typeof commandFn]
+        commandFn = commandFn[keys[i].toLowerCase() as keyof typeof commandFn]
       }
 
       const isFunction = (x: unknown): x is (options: KeyboardOpts) => void => typeof x === 'function'
@@ -161,18 +163,15 @@ export const COMMAND_MAP = Object.freeze({
         Statusline.showMessage(`Recording: @${afterKey.key}`)
         VIM.Statusline.update()
         Macro.clearMacro(afterKey.key)
-        // Wait to set status so that the key is not recorded
-        setTimeout(() => {
-          VIM.Macro.status = { playbackStatus: PlaybackStatus.RECORDING, register: afterKey.key }
-        })
+        VIM.Macro.status = { playbackStatus: PlaybackStatus.RECORDING, register: afterKey.key }
       }
     },
     at(opts: KeyboardCommand = {}) {
       if (opts.afterKeys) {
+        if (VIM.Macro.status.playbackStatus === PlaybackStatus.PLAYING) return
         const [afterKey] = opts.afterKeys
         const macro = Macro.getMacroText(VIM.VimBuffer.getMacroMap().get(afterKey.key) || [])
 
-        VIM.Macro.status = { playbackStatus: PlaybackStatus.PLAYING, register: afterKey.key }
         Macro.runMacro({ keys: macro, repeat: opts.repeat ?? 1 })
         return
       }
@@ -183,75 +182,30 @@ export const COMMAND_MAP = Object.freeze({
       }
     },
     o(opts: KeyboardCommand = {}) {
-      if (opts.shiftKey) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowUp' },
-          delay: 0,
-        })
-      }
       VIM.CommandQueue.add({
         func: DocsInteractions.pressKey,
-        params: { key: 'End' },
+        params: { key: opts.shiftKey ? 'Home' : 'End' },
         delay: 0,
       })
-      VIM.CommandQueue.add({
-        func: DocsInteractions.pressKey,
-        params: { key: 'Enter' },
-      })
+      VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'Enter' }, delay: 0 })
+      if (opts.shiftKey) VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowUp' } })
+      VIM.Vim.mode = VimMode.INSERT
     },
     f(opts: KeyboardCommand = {}) {
-      if (opts.afterKeys) {
-        // if (opts.afterKeys[0].key === 'Shift') return { code: VimBreakCodes.find, required: 1 }
-        if (opts.shiftKey) {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.jumpTo,
-            params: {
-              target: opts.afterKeys[0].key,
-              forward: false,
-              repeat: opts.repeat,
-            },
-            delay: 175,
-          })
-        } else {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowRight' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.jumpTo,
-            params: {
-              target: opts.afterKeys[0].key,
-              forward: true,
-              repeat: opts.repeat,
-            },
-            delay: 175,
-          })
-        }
-      }
-      return { code: VimBreakCodes.find, required: 1 }
+      if (!opts.afterKeys) return { code: VimBreakCodes.find, required: 1 }
+      VIM.CommandQueue.add({
+        func: DocsInteractions.jumpTo,
+        params: { target: opts.afterKeys[0].key, forward: !opts.shiftKey, repeat: opts.repeat },
+      })
+      return null
     },
     j(opts: KeyboardCommand = {}) {
       const { ctrlKey, shiftKey, altKey } = opts
       if (shiftKey) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowDown' },
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowLeft', opts: { ctrlKey: true } },
-        })
-        return VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'Backspace' },
-        })
+        VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'End' }, delay: 0 })
+        VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'Delete' }, delay: 0 })
+        VIM.CommandQueue.add({ func: DocsInteractions.pasteText, params: { text: ' ' } })
+        return null
       }
       if (!ctrlKey && !altKey && !shiftKey) {
         return VIM.CommandQueue.add({
@@ -276,6 +230,7 @@ export const COMMAND_MAP = Object.freeze({
         }
       }
       // Keys that we have motions for, ex gg, gk, gj
+      if (opts.shiftKey) return null
       const gKeys = ['g', 'j', 'k']
       if (opts.afterKeys && gKeys.includes(opts.afterKeys[0].key)) {
         if (opts.afterKeys[0].key === 'g') {
@@ -310,34 +265,20 @@ export const COMMAND_MAP = Object.freeze({
       if (opts.shiftKey) {
         VIM.CommandQueue.add({
           func: DocsInteractions.pressKey,
-          params: { key: 'ArrowLeft', opts: { ctrlKey: true } },
+          params: { key: 'Home' },
         })
       }
       VIM.Vim.mode = VimMode.INSERT
     },
     a(opts: KeyboardCommand = {}) {
-      VIM.CommandQueue.add({
-        func: DocsInteractions.pressKey,
-        params: { key: 'ArrowRight' },
-      })
-      if (opts.shiftKey) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowRight', opts: { ctrlKey: true } },
-        })
-      }
-
-      const COMMAND_QUEUE_DELAY = 15
-      setTimeout(() => {
-        VIM.Vim.mode = VimMode.INSERT
-      }, COMMAND_QUEUE_DELAY)
+      VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: opts.shiftKey ? 'End' : 'ArrowRight' } })
+      VIM.Vim.mode = VimMode.INSERT
     },
     $(opts: KeyboardCommand = {}) {
       VIM.CommandQueue.add({
         func: DocsInteractions.pressKey,
         params: {
-          key: 'ArrowRight',
-          opts: { ctrlKey: true },
+          key: 'End',
           repeat: opts.repeat,
         },
       })
@@ -345,7 +286,7 @@ export const COMMAND_MAP = Object.freeze({
     '0'() {
       VIM.CommandQueue.add({
         func: DocsInteractions.pressKey,
-        params: { key: 'ArrowLeft', opts: { ctrlKey: true } },
+        params: { key: 'Home' },
       })
     },
     h(opts: KeyboardCommand = {}) {
@@ -367,7 +308,19 @@ export const COMMAND_MAP = Object.freeze({
       })
     },
     r(opts: KeyboardCommand = {}) {
-      if (opts.metaKey) location.reload()
+      if (!opts.afterKeys) return { code: VimBreakCodes.replace, required: 1 }
+      const target = opts.afterKeys[0].key
+      if (target.length !== 1) return null
+      VIM.CommandQueue.add({
+        func: DocsInteractions.pressKey,
+        params: { key: 'ArrowRight', opts: { shiftKey: true }, repeat: opts.repeat },
+      })
+      VIM.CommandQueue.add({
+        func: DocsInteractions.pasteText,
+        params: { text: target, repeat: opts.repeat },
+      })
+      VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowLeft' } })
+      return null
     },
     w(opts: KeyboardCommand = {}) {
       VIM.CommandQueue.add({
@@ -375,7 +328,7 @@ export const COMMAND_MAP = Object.freeze({
         params: {
           key: 'ArrowRight',
           opts: { altKey: true },
-          repeat: opts.repeat ? opts.repeat + 1 : 1,
+          repeat: (opts.repeat ?? 1) + 1,
         },
         delay: 0,
       })
@@ -386,7 +339,7 @@ export const COMMAND_MAP = Object.freeze({
       })
     },
     e(opts: KeyboardCommand = {}) {
-      return VIM.CommandQueue.add({
+      VIM.CommandQueue.add({
         func: DocsInteractions.pressKey,
         params: {
           key: 'ArrowRight',
@@ -394,12 +347,10 @@ export const COMMAND_MAP = Object.freeze({
           repeat: opts.repeat,
         },
       })
+      VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowLeft' } })
     },
     p(opts: KeyboardCommand = {}) {
-      return VIM.CommandQueue.add({
-        func: DocsInteractions.pasteFromRegister,
-        params: { register: VimRegisters.DEFAULT, repeat: opts.repeat },
-      })
+      DocsInteractions.pasteFromRegister({ register: VimRegisters.DEFAULT, repeat: opts.repeat })
     },
     c: {
       c() {
@@ -419,181 +370,47 @@ export const COMMAND_MAP = Object.freeze({
           delay: 0,
         })
 
-        const DELAY = 30
-        setTimeout(() => {
-          VIM.Vim.mode = VimMode.INSERT
-        }, DELAY)
+        VIM.Vim.mode = VimMode.INSERT
       },
       i: {
-        w: () => {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pasteText,
-            params: { text: 'x' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft', opts: { altKey: true } },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: {
-              key: 'ArrowRight',
-              opts: { altKey: true, shiftKey: true },
-            },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace' },
-          })
+        w(opts: KeyboardCommand = {}) {
+          VIM.CommandQueue.add({ func: DocsInteractions.editWord, params: { around: false, repeat: opts.repeat } })
           VIM.Vim.mode = VimMode.INSERT
         },
       },
       a: {
-        w: () => {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pasteText,
-            params: { text: 'x' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft', opts: { altKey: true } },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: {
-              key: 'ArrowRight',
-              opts: { altKey: true, shiftKey: true },
-            },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace' },
-          })
+        w(opts: KeyboardCommand = {}) {
+          VIM.CommandQueue.add({ func: DocsInteractions.editWord, params: { around: true, repeat: opts.repeat } })
           VIM.Vim.mode = VimMode.INSERT
         },
       },
       k(opts: KeyboardCommand = {}) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.deleteLines,
-          params: { direction: 'up', mac: opts.mac, endsOnEmptyLine: true },
-          delay: 0,
-        })
+        DocsInteractions.deleteLines({ direction: 'up', mac: opts.mac, endsOnEmptyLine: true, repeat: opts.repeat })
         VIM.Vim.mode = VimMode.INSERT
       },
       j(opts: KeyboardCommand = {}) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.deleteLines,
-          params: { direction: 'down', mac: opts.mac, endsOnEmptyLine: true },
-          delay: 0,
-        })
+        DocsInteractions.deleteLines({ direction: 'down', mac: opts.mac, endsOnEmptyLine: true, repeat: opts.repeat })
         VIM.Vim.mode = VimMode.INSERT
       },
     },
     d: {
       k(opts: KeyboardCommand = {}) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.deleteLines,
-          params: {
-            direction: 'up',
-            mac: opts.mac,
-            endsOnEmptyLine: false,
-            repeat: opts.repeat,
-          },
-          delay: 0,
-        })
+        DocsInteractions.deleteLines({ direction: 'up', mac: opts.mac, endsOnEmptyLine: false, repeat: opts.repeat })
       },
       j(opts: KeyboardCommand = {}) {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.deleteLines,
-          params: {
-            direction: 'down',
-            mac: opts.mac,
-            endsOnEmptyLine: false,
-            repeat: opts.repeat,
-          },
-          delay: 0,
-        })
+        DocsInteractions.deleteLines({ direction: 'down', mac: opts.mac, endsOnEmptyLine: false, repeat: opts.repeat })
       },
-      d() {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.copyCurrentLine,
-          params: { fullLine: true },
-        })
-        // VIM.CommandQueue.add({
-        //   func: DocsInteractions.pressKey,
-        //   params: { key: 'Backspace', repeat: 2, opts: { shiftKey: true } },
-        // })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'Home' },
-          // delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'End', opts: { shiftKey: true } },
-          // delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'Backspace', repeat: 2 },
-        })
+      d(opts: KeyboardCommand = {}) {
+        DocsInteractions.deleteLines({ direction: 'down', repeat: (opts.repeat ?? 1) - 1, endsOnEmptyLine: false })
       },
       i: {
-        w() {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pasteText,
-            params: { text: 'x' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft', opts: { altKey: true } },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: {
-              key: 'ArrowRight',
-              opts: { altKey: true, shiftKey: true },
-            },
-            delay: 0,
-          })
-          return VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace' },
-          })
+        w(opts: KeyboardCommand = {}) {
+          VIM.CommandQueue.add({ func: DocsInteractions.editWord, params: { around: false, repeat: opts.repeat } })
         },
       },
       a: {
-        w() {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pasteText,
-            params: { text: 'x' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft', opts: { altKey: true } },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: {
-              key: 'ArrowRight',
-              opts: { altKey: true, shiftKey: true },
-            },
-            delay: 0,
-          })
-          return VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace' },
-          })
+        w(opts: KeyboardCommand = {}) {
+          VIM.CommandQueue.add({ func: DocsInteractions.editWord, params: { around: true, repeat: opts.repeat } })
         },
       },
     },
@@ -608,27 +425,18 @@ export const COMMAND_MAP = Object.freeze({
           params: { key: 'End', opts: { shiftKey: true } },
         })
         VIM.Vim.mode = VimMode.VISUAL_LINE
-      } else VIM.Vim.mode = VimMode.VISUAL
+      } else {
+        VIM.CommandQueue.add({
+          func: DocsInteractions.pressKey,
+          params: { key: 'ArrowRight', opts: { shiftKey: true } },
+        })
+        VIM.Vim.mode = VimMode.VISUAL
+      }
     },
     s: {
       i: {
-        w() {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowRight', opts: { altKey: true } },
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft', opts: { shiftKey: true, altKey: true } },
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pasteText,
-            params: { text: ' ' },
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pasteFromRegister,
-            params: { register: VimRegisters.DEFAULT },
-          })
+        w(opts: KeyboardCommand = {}) {
+          VIM.CommandQueue.add({ func: DocsInteractions.swapWord, params: { repeat: opts.repeat } })
         },
       },
     },
@@ -751,9 +559,6 @@ export const COMMAND_MAP = Object.freeze({
   COMMAND: {
     escape() {
       VIM.Vim.mode = VimMode.NORMAL
-    },
-    r(opts: KeyboardCommand = {}) {
-      if (opts.metaKey) location.reload()
     },
   },
   RUNNING: {},

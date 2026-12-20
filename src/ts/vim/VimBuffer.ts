@@ -23,13 +23,9 @@ export default class VimBuffer {
   }
 
   public setMacroMap({ key, opts, register }: { key: string; opts: KeyboardOpts; register: string }) {
-    this._macroMap.set(register, [
-      ...(this._macroMap.get(register) || []),
-      {
-        key,
-        opts,
-      },
-    ])
+    const recording = this._macroMap.get(register) ?? []
+    recording.push({ key, opts: { ...opts } })
+    this._macroMap.set(register, recording)
   }
 
   public addToBuffer<T extends SpecialRegisters>({

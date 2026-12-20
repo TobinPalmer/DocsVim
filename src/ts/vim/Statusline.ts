@@ -39,11 +39,21 @@ export default class Statusline {
     }
     `
 
+  private readonly modeText = document.createTextNode('')
+  private readonly errorText = document.createElement('div')
+  private readonly outputText = document.createElement('div')
+  private readonly commandText = document.createElement('div')
+  private readonly motionText = document.createElement('div')
+
   private constructor() {
     this.elem.classList.add('statusline')
-    this.cssElem.innerHTML = this.css
-    document.body.appendChild(this.elem)
-    document.body.appendChild(this.cssElem)
+    this.cssElem.textContent = this.css
+    this.errorText.className = 'center error'
+    this.outputText.className = 'center output'
+    this.commandText.className = 'center'
+    this.motionText.className = 'right'
+    this.elem.append(this.modeText, this.errorText, this.outputText, this.commandText, this.motionText)
+    document.body.append(this.elem, this.cssElem)
   }
 
   public static get Instance() {
@@ -66,12 +76,15 @@ export default class Statusline {
    * Updates the statusline
    */
   public update(): void {
-    this.elem.innerHTML = `
-    -- ${VIM.Vim.mode} --
-    <div class='center error'>${Statusline.error}</div>
-    <div class='center output'>${Statusline.error === '' ? Statusline.message : ''}</div>
-    <div class='center'>${VIM.Motion.commandKeys}</div>
-    <div class='right'>${VIM.Motion.statusString}</div>
-    `
+    const values: [Node, string][] = [
+      [this.modeText, `-- ${VIM.Vim.mode} --`],
+      [this.errorText, Statusline.error],
+      [this.outputText, Statusline.error === '' ? Statusline.message : ''],
+      [this.commandText, VIM.Motion.commandKeys],
+      [this.motionText, VIM.Motion.statusString],
+    ]
+    for (const [node, text] of values) {
+      if (node.textContent !== text) node.textContent = text
+    }
   }
 }

@@ -1,8 +1,8 @@
-import { KeyboardOpts, LAST_COMMAND_KEYS, MacroStatus, PlaybackStatus } from '../types/vimTypes'
+import { KeyboardOpts, LAST_COMMAND_KEYS, MacroStatus, PlaybackStatus, VimMode } from '../types/vimTypes'
 import { VIM } from '../main'
+import DocsInteractions from '../docs/DocsInteractions'
 
 export default class Macro {
-  public static PASTE_ESCAPE = 'IHopeNobodyTypesThisIfYouDoYouAreBadLol'
   private static _instance: Macro
 
   private constructor() {
@@ -27,123 +27,39 @@ export default class Macro {
     VIM.VimBuffer.setMacroMap({ key, opts, register })
   }
 
-  public static runMacro({ keys, repeat = 1 }: { keys: LAST_COMMAND_KEYS[]; repeat?: number }) {
-    const isFunction = (x: unknown): x is (options: KeyboardOpts) => void => typeof x === 'function'
-
-    const playbackInterval = 0
-    const repeatDelay = 0
-
-    let count = 0
-    const intervalId = setInterval(() => {
-      const { key, opts } = keys[count]
-      if (!key) return
-      if (isFunction(key)) {
-        key(opts)
-      } else {
-        VIM.Vim.keydown(key, opts)
-      }
-      count++
-
-      if (count === keys.length) {
-        clearInterval(intervalId)
-        VIM.Macro.status.playbackStatus = PlaybackStatus.STOPPED
-
-        // Repeat the macro if necessary
-        if (repeat > 1) {
-          setTimeout(() => {
-            Macro.runMacro({ keys, repeat: repeat - 1 })
-          }, repeatDelay)
+  // eslint-disable-next-line complexity
+  public static async runMacro({ keys, repeat = 1 }: { keys: LAST_COMMAND_KEYS[]; repeat?: number }) {
+    if (VIM.Macro.status.playbackStatus === PlaybackStatus.PLAYING) return
+    VIM.Macro.status.playbackStatus = PlaybackStatus.PLAYING
+    repeat = Math.min(Math.max(0, Math.floor(repeat) || 0), VIM.VARIABLES.EXCESSIVE_REPEAT)
+    try {
+      // A target-key binding must reset its parser before playback feeds more keys.
+      await Promise.resolve()
+      for (let iteration = 0; iteration < repeat; iteration++) {
+        for (const { key, opts } of keys) {
+          if (VIM.Macro.status.playbackStatus !== PlaybackStatus.PLAYING) return
+          const insert = VIM.Vim.mode === VimMode.INSERT
+          const handled = VIM.Vim.keydown(key, opts)
+          if (insert && !handled) {
+            if (key.length === 1) DocsInteractions.pasteText({ text: key })
+            else if (key === 'Enter') DocsInteractions.pasteText({ text: '\n' })
+            else if (key === 'Tab') DocsInteractions.pasteText({ text: '\t' })
+            else if (key === 'Backspace') DocsInteractions.pressKey({ key: 'Backspace' })
+          }
+          await VIM.CommandQueue.whenIdle()
         }
       }
-    }, playbackInterval)
+    } finally {
+      VIM.Macro.status.playbackStatus = PlaybackStatus.STOPPED
+    }
   }
 
   public static clearMacro(register: string) {
-    VIM.VimBuffer.getMacroMap().get(register)?.splice(0)
+    VIM.VimBuffer.getMacroMap().delete(register)
   }
 
-  // eslint-disable-next-line complexity
+  /** Copy recordings before playback so running a macro never rewrites its register. */
   public static getMacroText(keys: LAST_COMMAND_KEYS[]) {
-    let flag = false
-    let insertPosition: number | null = null
-    let temp = ''
-
-    for (let i = 0; i < keys.length; i++) {
-      if (!flag && ['i', 'I', 'a', 'A', 'o', 'O'].includes(keys[i].key as string)) {
-        flag = true
-        insertPosition = i
-        continue
-      }
-
-      if (flag && keys[i].key === 'Escape') {
-        if (insertPosition !== null) {
-          keys.splice(insertPosition, 0, { key: Macro.PASTE_ESCAPE, opts: {} })
-          keys[insertPosition + 1].key = this.cleanText(temp)
-
-          keys.splice(insertPosition + 2, i - insertPosition)
-
-          i = insertPosition + 1
-        }
-        temp = ''
-        flag = false
-        insertPosition = null
-        continue
-      }
-
-      if (flag) {
-        temp += keys[i].key
-      }
-    }
-
-    if (flag && temp !== '' && insertPosition !== null) {
-      keys.splice(insertPosition, 0, { key: Macro.PASTE_ESCAPE, opts: {} })
-      keys[insertPosition + 1].key = this.cleanText(temp)
-      keys.splice(insertPosition + 2)
-    }
-
-    return keys
-  }
-
-  private static cleanText(input: string): string {
-    const keys = [
-      { key: 'Enter', replaceWith: '\n' },
-      { key: 'Space', replaceWith: ' ' },
-      // other keys can be added here
-    ]
-
-    keys.forEach(({ key, replaceWith }) => {
-      let index = input.indexOf(key)
-      while (index !== -1) {
-        input = input.slice(0, index) + replaceWith + input.slice(index + key.length)
-        index = input.indexOf(key)
-      }
-    })
-
-    // handle backspace separately due to deletion of previous character
-    let backspace = input.indexOf('Backspace')
-    while (backspace !== -1) {
-      if (backspace === 0) {
-        input = input.slice('Backspace'.length)
-      } else {
-        input = input.slice(0, backspace - 1) + input.slice(backspace + 'Backspace'.length)
-      }
-      backspace = input.indexOf('Backspace')
-    }
-
-    input = input.replace(
-      /\\([nt]|Arrow(?:Up|Down|Left|Right)|Escape|Command|Control|Alt|Shift|Meta)/g,
-      (_unused, match) => {
-        switch (match) {
-          case 'n':
-            return '\n'
-          case 't':
-            return '\t'
-          default:
-            return ''
-        }
-      },
-    )
-
-    return input
+    return keys.map(({ key, opts }) => ({ key, opts: { ...opts } }))
   }
 }

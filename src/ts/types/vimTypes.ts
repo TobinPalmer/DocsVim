@@ -13,6 +13,7 @@ export enum VimRegisters {
 }
 
 export enum VimBreakCodes {
+  'replace' = 'REPLACE',
   'find' = 'FIND',
   'macro' = 'MACRO',
   'macro_register' = 'MACRO_REGISTER',
@@ -38,6 +39,7 @@ export type KeyboardOpts = Partial<{
   metaKey: boolean
   shiftKey: boolean
   altKey: boolean
+  repeat: number
   mac: boolean
   afterKeys: { key: keyof Keys; opts: KeyboardOpts }[]
 }>

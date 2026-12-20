@@ -6,29 +6,98 @@ import { ClipboardContent, CopyTypes, type KeyboardOpts, VimMode, VimRegisters }
 /**
  * This class is used to interact with the Google Docs page
  */
+const COMPOSITION_KEY_CODE = 229
+
 export default class DocsInteractions {
+  private static readonly generatedEvents = new WeakSet<Event>()
+  private activeDocument: Document | null = null
+  private activeFrame: HTMLIFrameElement | null = null
+  private detachDocument: (() => void) | null = null
+  private detachFrame: (() => void) | null = null
+  private readonly cleanup: (() => void)[] = []
+  private refreshFrame: number | null = null
+  private readonly observer: MutationObserver
+  private readonly cursorObserver: MutationObserver
+
   constructor() {
-    DocsInteractions.textTarget()
-      .then((target) => {
-        target.addEventListener('keydown', (event) => {
-          const opts: KeyboardOpts = {
-            ctrlKey: event.ctrlKey,
-            metaKey: event.metaKey,
-            shiftKey: event.shiftKey,
-            altKey: event.altKey,
-          }
-          if (event.key === 'Shift') return
-          // Sends the keydown event to the vim class to handle it
-          if (VIM.Vim.keydown(event.key, opts)) {
-            event.preventDefault()
-            event.stopPropagation()
-            event.stopImmediatePropagation()
-          }
+    this.cursorObserver = new MutationObserver(() => this.scheduleRefresh())
+    this.observer = new MutationObserver((records) => {
+      const relevant = records.some((record) =>
+        [...record.addedNodes, ...record.removedNodes].some((node) => {
+          if (node.nodeType !== Node.ELEMENT_NODE) return false
+          const element = node as Element
+          const selector = '.kix-cursor, .kix-cursor-caret, .docs-texteventtarget-iframe, #fontSizeSelect'
+          return element.matches(selector) || element.querySelector(selector) !== null
+        }),
+      )
+      if (relevant) this.scheduleRefresh()
+    })
+    this.observer.observe(document.body, { childList: true, subtree: true })
+    const fontChanged = () => this.scheduleRefresh()
+    document.addEventListener('input', fontChanged)
+    document.addEventListener('change', fontChanged)
+    this.cleanup.push(() => {
+      document.removeEventListener('input', fontChanged)
+      document.removeEventListener('change', fontChanged)
+    })
+    // Initialization runs after the shared VIM object has finished construction.
+    this.scheduleRefresh()
+  }
+
+  public dispose() {
+    this.observer.disconnect()
+    this.cursorObserver.disconnect()
+    if (this.refreshFrame !== null) cancelAnimationFrame(this.refreshFrame)
+    this.cleanup.forEach((cleanup) => cleanup())
+    this.detachDocument?.()
+    this.detachFrame?.()
+  }
+
+  private scheduleRefresh() {
+    if (this.refreshFrame !== null) return
+    this.refreshFrame = requestAnimationFrame(() => {
+      this.refreshFrame = null
+      this.attachTarget()
+      this.cursorObserver.disconnect()
+      DocsInteractions.correctCursorSize()
+      const caret = DocsInteractions.getUserCursor?.querySelector('.kix-cursor-caret')
+      if (caret) this.cursorObserver.observe(caret, { attributes: true, attributeFilter: ['style'] })
+    })
+  }
+
+  private attachTarget() {
+    const frame = document.querySelector<HTMLIFrameElement>('.docs-texteventtarget-iframe')
+    if (!frame) return
+    if (this.activeFrame !== frame) {
+      this.detachFrame?.()
+      this.activeFrame = frame
+      const load = () => this.scheduleRefresh()
+      frame.addEventListener('load', load)
+      this.detachFrame = () => frame.removeEventListener('load', load)
+    }
+    const targetDocument = frame.contentDocument
+    if (!targetDocument || this.activeDocument === targetDocument) return
+    this.detachDocument?.()
+    this.activeDocument = targetDocument
+    const keydown = (event: KeyboardEvent) => {
+      if (DocsInteractions.generatedEvents.has(event) || event.isComposing || event.keyCode === COMPOSITION_KEY_CODE)
+        return
+      const target = event.target as Element | null
+      if (!target?.closest?.('[contenteditable="true"]')) return
+      if (
+        VIM.Vim.keydown(event.key, {
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
         })
-      })
-      .catch((err) => {
-        throw new Error(err)
-      })
+      ) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+      }
+    }
+    targetDocument.addEventListener('keydown', keydown, true)
+    this.detachDocument = () => targetDocument.removeEventListener('keydown', keydown, true)
   }
 
   /**
@@ -45,9 +114,7 @@ export default class DocsInteractions {
 
       if (cursorName.length <= 0) cursor = element
     })
-    if (cursor !== null) return cursor
-
-    return document.querySelector('.kix-cursor')
+    return cursor
   }
 
   /**
@@ -68,30 +135,21 @@ export default class DocsInteractions {
    * Returns the font size of the Google doc
    */
   public static getFontSize(): number {
-    return parseInt(
-      (
-        document.querySelector(
-          '#fontSizeSelect .goog-toolbar-combo-button-outer-box.goog-inline-block .goog-toolbar-combo-button-input.jfk-textinput',
-        ) as HTMLInputElement
-      ).value,
-      10,
-    )
+    const input = document.querySelector<HTMLInputElement>('#fontSizeSelect input')
+    const size = parseFloat(input?.value ?? '')
+    const defaultSize = 11
+    return Number.isFinite(size) && size > 0 ? size : defaultSize
   }
 
   public static correctCursorSize() {
-    const DELAY = 0
-    setTimeout(() => {
-      const currentFontSize = this.getFontSize()
-      const CURSOR_WIDTH = currentFontSize / 2
-      this.setCursorWidth({ width: CURSOR_WIDTH })
-    }, DELAY)
+    const insert = VIM.Vim.mode === VimMode.INSERT
+    this.setCursorWidth({ width: insert ? 2 : this.getFontSize() / 2, isInsertMode: insert })
   }
 
   /**
    * Stops selecting text
    */
   public static stopSelecting() {
-    VIM.Vim.mode = VimMode.INSERT
     VIM.CommandQueue.add({
       func: DocsInteractions.pressKey,
       params: { key: 'ArrowRight' },
@@ -109,15 +167,14 @@ export default class DocsInteractions {
    * @param repeat the number of times to paste
    */
   public static pasteText({ text, repeat = 1 }: { text: string; repeat?: number }): typeof DocsInteractions {
-    const element = (
-      (document.getElementsByClassName('docs-texteventtarget-iframe')[0] as HTMLIFrameElement)
-        .contentDocument as Document
-    ).querySelector('[contenteditable=true]') as HTMLElement
+    const frame = document.querySelector<HTMLIFrameElement>('.docs-texteventtarget-iframe')
+    const element = frame?.contentDocument?.querySelector<HTMLElement>('[contenteditable="true"]')
+    if (!element) return this
 
     const data = new DataTransfer()
     data.setData('text/plain', text.repeat(repeat))
 
-    const paste = new ClipboardEvent('paste', { clipboardData: data })
+    const paste = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
     if (paste.clipboardData !== null) paste.clipboardData.setData('text/plain', text.repeat(repeat))
 
     element.dispatchEvent(paste)
@@ -126,13 +183,9 @@ export default class DocsInteractions {
 
   public static async getTextFromRegister({ register: buffer }: { register: keyof typeof VimRegisters }) {
     const text = await VIM.Register.getClipboardContent()
-    if (text === null) return
-
-    VIM.Register.formatClipboardContent(text.content ?? ('' as ClipboardContent)).then(() => {
-      const { content, type } = text
-      VIM.Register.register.set(buffer, { content, type })
-      return Promise.resolve(text)
-    })
+    if (text === null) return null
+    VIM.Register.register.set(buffer, text)
+    return text
   }
 
   /**
@@ -147,18 +200,18 @@ export default class DocsInteractions {
   }) {
     const text = VIM.Register.register.get(buffer)
 
-    if (text === null) return
+    if (!text) return
 
     if (text?.type === CopyTypes.FULL_LINE) {
       VIM.CommandQueue.add({
         func: DocsInteractions.pressKey,
         params: { key: 'End' },
       })
+    } else {
+      VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowRight' }, delay: 0 })
     }
-    VIM.CommandQueue.add({
-      func: DocsInteractions.pasteText,
-      params: { text: text?.content ?? '', repeat },
-    })
+    VIM.CommandQueue.add({ func: DocsInteractions.pasteText, params: { text: text.content ?? '', repeat }, delay: 0 })
+    VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowLeft' } })
   }
 
   /**
@@ -170,16 +223,8 @@ export default class DocsInteractions {
       params: { key: 'Home', opts: { shiftKey: true } },
     })
 
-    VIM.Register.copyText({ fullLine: fullLine ?? false }).then(() => {
-      VIM.CommandQueue.add({
-        func: DocsInteractions.pressKey,
-        params: { key: 'ArrowRight' },
-      })
-    })
-
-    VIM.Vim.mode = VimMode.NORMAL
-
-    return Promise.resolve(VIM.Register.register.get(VimRegisters.DEFAULT))
+    VIM.CommandQueue.add({ func: VIM.Register.copyText, params: { fullLine: fullLine ?? false } })
+    VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowRight' } })
   }
 
   /**
@@ -191,16 +236,8 @@ export default class DocsInteractions {
       params: { key: 'End', opts: { shiftKey: true } },
     })
 
-    VIM.Register.copyText({ fullLine: fullLine ?? false }).then(() => {
-      VIM.CommandQueue.add({
-        func: DocsInteractions.pressKey,
-        params: { key: 'ArrowLeft', repeat: 2 },
-      })
-    })
-
-    VIM.Vim.mode = VimMode.NORMAL
-
-    return Promise.resolve(VIM.Register.register.get(VimRegisters.DEFAULT))
+    VIM.CommandQueue.add({ func: VIM.Register.copyText, params: { fullLine: fullLine ?? false } })
+    VIM.CommandQueue.add({ func: DocsInteractions.pressKey, params: { key: 'ArrowLeft' } })
   }
 
   /**
@@ -216,11 +253,8 @@ export default class DocsInteractions {
       params: { key: 'End', opts: { shiftKey: true } },
     })
 
-    VIM.Register.copyText({ fullLine }).then(() => {
-      DocsInteractions.stopSelecting()
-    })
-
-    VIM.Vim.mode = VimMode.NORMAL
+    VIM.CommandQueue.add({ func: VIM.Register.copyText, params: { fullLine } })
+    VIM.CommandQueue.add({ func: DocsInteractions.stopSelecting, params: [] })
   }
 
   /**
@@ -231,14 +265,16 @@ export default class DocsInteractions {
     const cursor = this.getUserCursor
 
     if (cursor === null) return false
-    const caret = cursor.querySelector('.kix-cursor-caret') as HTMLElement
+    const caret = cursor.querySelector<HTMLElement>('.kix-cursor-caret')
+    if (caret === null) return false
 
-    caret.style.borderWidth = `${width}px`
+    if (caret.style.borderWidth !== `${width}px` || caret.style.getPropertyPriority('border-width') !== 'important')
+      caret.style.setProperty('border-width', `${width}px`, 'important')
     const HALF_OPACITY = 0.5
-    const cursorColor = `rgba(${isInsertMode ? 1 : HALF_OPACITY}, 0, 0, ${isInsertMode ? 1 : HALF_OPACITY})`
+    const cursorColor = `rgba(0, 0, 0, ${isInsertMode ? 1 : HALF_OPACITY})`
     // const cursorColor = `rgba(0, 0, 0, 0.5)`
-    caret.style.setProperty('border-color', cursorColor, 'important')
-    caret.style.mixBlendMode = 'difference'
+    if (caret.style.borderColor !== cursorColor) caret.style.setProperty('border-color', cursorColor, 'important')
+    if (caret.style.mixBlendMode !== 'difference') caret.style.mixBlendMode = 'difference'
     return true
   }
 
@@ -277,107 +313,30 @@ export default class DocsInteractions {
    * @param endsOnEmptyLine if the cursor should end on an empty line
    */
   public static deleteLines({
-    mac,
-    repeat,
     direction,
-    endsOnEmptyLine = true,
+    repeat = 1,
+    endsOnEmptyLine = false,
   }: {
     mac?: boolean
     repeat?: number
     direction: 'up' | 'down'
     endsOnEmptyLine?: boolean
   }): void {
-    mac ??= VIM.isMac
-    if (mac) {
-      if (direction === 'up') {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowRight', opts: { ctrlKey: true } },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowLeft', opts: { shiftKey: true, ctrlKey: true } },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowUp', opts: { shiftKey: true }, repeat },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'Backspace', opts: { ctrlKey: true } },
-          delay: 0,
-        })
-        if (!endsOnEmptyLine) {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowDown' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace' },
-            delay: 0,
-          })
-        }
-      } else {
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowDown', repeat },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowRight', opts: { ctrlKey: true } },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowLeft', opts: { shiftKey: true, ctrlKey: true } },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowUp', opts: { shiftKey: true }, repeat },
-          delay: 0,
-        })
-        VIM.CommandQueue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'Backspace', opts: { ctrlKey: true } },
-          delay: 0,
-        })
-        if (endsOnEmptyLine) {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace', opts: { ctrlKey: true } },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Enter' },
-            delay: 0,
-          })
-        } else {
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'Backspace', opts: { ctrlKey: true } },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowDown' },
-            delay: 0,
-          })
-          VIM.CommandQueue.add({
-            func: DocsInteractions.pressKey,
-            params: { key: 'ArrowLeft', opts: { ctrlKey: true } },
-            delay: 0,
-          })
-        }
-      }
-    }
+    const queue = VIM.CommandQueue
+    queue.add({ func: DocsInteractions.pressKey, params: { key: direction === 'up' ? 'End' : 'Home' }, delay: 0 })
+    queue.add({
+      func: DocsInteractions.pressKey,
+      params: { key: direction === 'up' ? 'ArrowUp' : 'ArrowDown', opts: { shiftKey: true }, repeat },
+      delay: 0,
+    })
+    queue.add({
+      func: DocsInteractions.pressKey,
+      params: { key: direction === 'up' ? 'Home' : 'End', opts: { shiftKey: true } },
+      delay: 0,
+    })
+    queue.add({ func: VIM.Register.copyText, params: { fullLine: true }, delay: 0 })
+    queue.add({ func: DocsInteractions.pressKey, params: { key: 'Backspace' }, delay: 0 })
+    if (!endsOnEmptyLine) queue.add({ func: DocsInteractions.pressKey, params: { key: 'Delete' }, delay: 0 })
   }
 
   /**
@@ -386,6 +345,7 @@ export default class DocsInteractions {
    * @param opts the options for the key
    * @param repeat how many times to repeat the key
    */
+  // eslint-disable-next-line complexity
   public static pressKey({
     key,
     opts = {},
@@ -395,9 +355,10 @@ export default class DocsInteractions {
     opts?: KeyboardOpts
     repeat?: number
   }): typeof DocsInteractions {
-    opts.mac = opts.mac ?? VIM.isMac
-    const element = (document.getElementsByClassName('docs-texteventtarget-iframe')[0] as HTMLIFrameElement)
-      .contentDocument as Document
+    opts = { ...opts, mac: opts.mac ?? VIM.isMac }
+    const frame = document.querySelector<HTMLIFrameElement>('.docs-texteventtarget-iframe')
+    const targetDocument = frame?.contentDocument
+    const element = targetDocument?.querySelector<HTMLElement>('[contenteditable="true"]')
     if (!element) return this
 
     const keyMapper = {
@@ -406,6 +367,7 @@ export default class DocsInteractions {
       ArrowLeft: 37,
       ArrowRight: 39,
       Backspace: 8,
+      Delete: 46,
       Enter: 13,
       Home: 36,
       End: 35,
@@ -413,14 +375,18 @@ export default class DocsInteractions {
     } as const
 
     const event = new KeyboardEvent('keydown', {
-      keyCode: keyMapper[key as keyof typeof keyMapper] || null,
+      keyCode: keyMapper[key as keyof typeof keyMapper] ?? 0,
+      bubbles: true,
+      cancelable: true,
       key: FormatKey.format(key, opts.mac),
-      ctrlKey: opts.ctrlKey && !opts.mac,
+      ctrlKey: !opts.mac && (opts.ctrlKey || opts.altKey),
       shiftKey: opts.shiftKey,
-      altKey: opts.altKey,
-      metaKey: VIM.isMac && (opts.ctrlKey || false),
+      altKey: opts.mac && opts.altKey,
+      metaKey: opts.metaKey || (opts.mac && opts.ctrlKey),
     })
 
+    DocsInteractions.generatedEvents.add(event)
+    repeat = Math.max(0, Math.min(Math.floor(repeat) || 0, VIM.VARIABLES.EXCESSIVE_REPEAT))
     for (let i = 0; i < repeat; i++) element.dispatchEvent(event)
     return this
   }
@@ -431,67 +397,97 @@ export default class DocsInteractions {
    * @param forward Whether to go forward or backward
    * @param repeat How many times to repeat
    */
-  public static jumpTo({
+  // eslint-disable-next-line complexity
+  public static async jumpTo({
     target,
     forward = true,
     repeat = 1,
   }: {
-    target: keyof Keys
+    target: string
     forward?: boolean
     repeat?: number
-  }): void {
-    if (forward)
-      VIM.CommandQueue.add({
-        func: DocsInteractions.copyToEnd,
-        params: { fullLine: true },
-      })
-    else
-      VIM.CommandQueue.add({
-        func: DocsInteractions.copyToStart,
-        params: { fullLine: true },
-      })
-
-    VIM.CommandQueue.add({
-      func: DocsInteractions.getTextFromRegister,
-      params: { register: VimRegisters.DEFAULT },
-    })
-
-    function analyseText(text: string) {
-      const ERROR_INDEX = -1
-      const arr = text.split('')
-      let index = ERROR_INDEX
-      let count = 1
-      if (!forward) arr.reverse()
-      for (let i = 0; i < arr.length; i++) {
-        if (arr[i] === target) {
-          if (count === repeat) index = i
-          count++
-        }
+  }): Promise<void> {
+    DocsInteractions.pressKey({ key: forward ? 'End' : 'Home', opts: { shiftKey: true } })
+    const content = await DocsInteractions.readSelection()
+    if (content?.content) DocsInteractions.pressKey({ key: forward ? 'ArrowLeft' : 'ArrowRight' })
+    if (content === null) return
+    const text = content.content ?? ''
+    let found = -1
+    let remaining = repeat
+    for (
+      let index = forward ? 1 : text.length - 1;
+      forward ? index < text.length : index >= 0;
+      index += forward ? 1 : -1
+    ) {
+      if (text[index] === target && --remaining === 0) {
+        found = index
+        break
       }
-
-      if (index === ERROR_INDEX) return { index: null, length: null }
-      return { index: index + 1, length: arr.length }
     }
+    if (found !== -1)
+      DocsInteractions.pressKey({
+        key: forward ? 'ArrowRight' : 'ArrowLeft',
+        repeat: forward ? found : text.length - found,
+      })
+  }
 
-    const CLIPBOARD_COPY_DELAY = 100
+  private static async readSelection() {
+    // Copying an empty selection may leave the clipboard unchanged in Docs.
+    try {
+      await navigator.clipboard.writeText('')
+    } catch {
+      return null
+    }
+    DocsInteractions.copy()
+    return VIM.Register.getClipboardContent()
+  }
 
-    setTimeout(() => {
-      const regContent = VIM.Register.register.get(VimRegisters.DEFAULT)?.content ?? ''
-      const analyse = analyseText(regContent)
-      if (analyse.index === null) return
-      const queue = VIM.CommandQueue
-      if (forward) {
-        queue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowRight', repeat: analyse.index },
-        })
-      } else {
-        queue.add({
-          func: DocsInteractions.pressKey,
-          params: { key: 'ArrowLeft', repeat: analyse.index },
-        })
-      }
-    }, CLIPBOARD_COPY_DELAY)
+  /** Select a word using line text, including adjacent whitespace for aw. */
+  // eslint-disable-next-line complexity
+  public static async editWord({ around = false, repeat = 1 }: { around?: boolean; repeat?: number }) {
+    DocsInteractions.pressKey({ key: 'Home', opts: { shiftKey: true } })
+    const before = await DocsInteractions.readSelection()
+    if (before?.content) DocsInteractions.pressKey({ key: 'ArrowRight' })
+    if (before === null) return false
+    DocsInteractions.pressKey({ key: 'End', opts: { shiftKey: true } })
+    const after = await DocsInteractions.readSelection()
+    if (after?.content) DocsInteractions.pressKey({ key: 'ArrowLeft' })
+    if (after === null) return false
+    const prefix = before.content ?? ''
+    const text = prefix + (after.content ?? '')
+    if (!text) return false
+    const cursor = Math.min(prefix.length, text.length - 1)
+    const tokens = [...text.matchAll(/[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+|\s+/gu)]
+    const tokenIndex = tokens.findIndex(
+      (token) => (token.index ?? 0) <= cursor && (token.index ?? 0) + token[0].length > cursor,
+    )
+    if (tokenIndex < 0) return false
+    let start = tokens[tokenIndex].index ?? 0
+    let end = start + tokens[tokenIndex][0].length
+    let remaining = repeat - 1
+    for (let index = tokenIndex + 1; index < tokens.length && remaining > 0; index++) {
+      end = (tokens[index].index ?? 0) + tokens[index][0].length
+      if (!/^\s+$/.test(tokens[index][0])) remaining--
+    }
+    if (around) {
+      if (/\s/.test(text[end] ?? '')) while (end < text.length && /\s/.test(text[end])) end++
+      else while (start > 0 && /\s/.test(text[start - 1])) start--
+    }
+    const content = text.slice(start, end) as ClipboardContent
+    VIM.Register.register.set(VimRegisters.DEFAULT, { content, type: CopyTypes.TEXT })
+    DocsInteractions.pressKey({ key: 'ArrowLeft', repeat: prefix.length - start })
+    DocsInteractions.pressKey({ key: 'ArrowRight', opts: { shiftKey: true }, repeat: end - start })
+    DocsInteractions.pressKey({ key: 'Backspace' })
+    return true
+  }
+
+  public static async swapWord({ repeat = 1 }: { repeat?: number }) {
+    const saved = VIM.Register.register.get(VimRegisters.DEFAULT)?.content
+    if (saved === null || typeof saved === 'undefined') return
+    if (await DocsInteractions.editWord({ repeat })) {
+      DocsInteractions.pasteText({ text: saved })
+      DocsInteractions.pressKey({ key: 'ArrowLeft' })
+    }
   }
 
   /**
@@ -511,16 +507,14 @@ export default class DocsInteractions {
    * Undoes the last action
    */
   public static undo(): void {
-    DocsInteractions._openEditMenu()
-    DocsInteractions.pressHTMLElement({ selector: '[id=":71"]', repeat: 1 })
+    DocsInteractions._pressEditMenuItem('undo')
   }
 
   /**
    * Copies the selected text to your system clipboard
    */
   public static copy(): void {
-    DocsInteractions._openEditMenu()
-    DocsInteractions.pressHTMLElement({ selector: '[id=":76"]', repeat: 2 })
+    DocsInteractions._pressEditMenuItem('content-copy')
   }
 
   /**
@@ -579,21 +573,23 @@ export default class DocsInteractions {
    */
   public static pressHTMLElement({
     selector,
+    element,
     clickingMenuItem = false,
     repeat = 1,
   }: {
-    selector: string
+    selector?: string
+    element?: Element
     clickingMenuItem?: boolean
     repeat?: number
   }) {
-    const element = document.querySelector(selector)
-    if (!element) return
+    const target = element ?? (selector ? document.querySelector(selector) : null)
+    if (!target) return
 
     const opts = { bubbles: true }
 
     if (!clickingMenuItem) {
       const mousedown = new MouseEvent('mousedown', opts)
-      for (let i = 0; i < repeat; i++) element.dispatchEvent(mousedown)
+      for (let i = 0; i < repeat; i++) target.dispatchEvent(mousedown)
     }
 
     const events = {
@@ -605,11 +601,11 @@ export default class DocsInteractions {
     }
 
     for (let i = 0; i < repeat; i++) {
-      element.dispatchEvent(events.mouseenter)
-      element.dispatchEvent(events.mousedown)
-      element.dispatchEvent(events.mouseup)
-      element.dispatchEvent(events.click)
-      element.dispatchEvent(events.mouseleave)
+      target.dispatchEvent(events.mouseenter)
+      target.dispatchEvent(events.mousedown)
+      target.dispatchEvent(events.mouseup)
+      target.dispatchEvent(events.click)
+      target.dispatchEvent(events.mouseleave)
     }
   }
 
@@ -625,6 +621,22 @@ export default class DocsInteractions {
    */
   private static _openHighlightMenu(): void {
     DocsInteractions.pressHTMLElement({ selector: '#bgColorButton' })
+  }
+
+  /** Generated menu IDs change between Docs sessions; icons identify the action. */
+  private static _pressEditMenuItem(action: 'undo' | 'content-copy') {
+    DocsInteractions._openEditMenu()
+    const icons = document.querySelectorAll(`.goog-menu .docs-icon-editors-ia-${action}`)
+    for (const icon of icons) {
+      const item = icon.closest('[role="menuitem"]')
+      const menu = item?.closest('[role="menu"]')
+      if (!item || !menu) continue
+      const style = getComputedStyle(menu)
+      if (style.display === 'none' || style.visibility === 'hidden') continue
+      if (item.matches('.goog-menuitem-disabled, [aria-disabled="true"], [aria-hidden="true"]')) continue
+      DocsInteractions.pressHTMLElement({ element: item, clickingMenuItem: true })
+      return
+    }
   }
 
   /**

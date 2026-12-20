@@ -1,24 +1,18 @@
 import DocsInteractions from '../docs/DocsInteractions'
 import { type ClipboardContent, CopyTypes, type RegisterContent, VimRegisters } from '../types/vimTypes'
-import { VIM } from '../main'
 
 /**
  * Register class handles the vim clipboard which is separate from the system clipboard
  */
+const CLIPBOARD_RETRIES = 10
+
 export default class Register {
   private static _instance: Register
+  private readonly clipboardRetries = CLIPBOARD_RETRIES
   private readonly registerContent: Map<keyof typeof VimRegisters, RegisterContent>
 
   private constructor() {
     this.registerContent = new Map<keyof typeof VimRegisters, RegisterContent>()
-    this.getClipboardContent()
-      .then((content) => {
-        if (content !== null)
-          this.registerContent.set(VimRegisters.DEFAULT, { content: content.content, type: CopyTypes.TEXT })
-      })
-      .catch((error) => {
-        throw new Error(error)
-      })
   }
 
   // Gets an instance of the Register class
@@ -43,7 +37,7 @@ export default class Register {
    * If the Document isn't focused, it will try again.
    */
   public async getClipboardContent({ fullLine = false }: { fullLine?: boolean } = {}) {
-    const maxRetries = 10
+    const maxRetries = this.clipboardRetries
     const delay = 250
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
@@ -57,19 +51,8 @@ export default class Register {
 
         content = ((await navigator.clipboard.readText()) ?? '') as ClipboardContent
 
-        if (fullLine) {
-          const selection = (`\n${content}` ?? '') as ClipboardContent
-          content = selection
-
-          newContent.content = selection
-          newContent.type = CopyTypes.FULL_LINE
-
-          this.registerContent.set(VimRegisters.DEFAULT, { content: selection, type: CopyTypes.FULL_LINE })
-        } else {
-          newContent.content = content
-
-          this.registerContent.set(VimRegisters.DEFAULT, { content: content ?? '', type: CopyTypes.TEXT })
-        }
+        newContent.content = (fullLine ? `\n${content}` : content) as ClipboardContent
+        newContent.type = fullLine ? CopyTypes.FULL_LINE : CopyTypes.TEXT
 
         return newContent
       } catch (error) {
@@ -85,26 +68,10 @@ export default class Register {
   /**
    * Copies text that is selected by the user
    */
-  public copyText({ fullLine = false }: { fullLine?: boolean } = {}) {
-    VIM.CommandQueue.add({
-      func: DocsInteractions.pressHTMLElement,
-      params: { selector: '#docs-edit-menu' },
-      delay: 0,
-    })
-
-    VIM.CommandQueue.add({
-      func: DocsInteractions.pressHTMLElement,
-      params: { selector: '[id=":75"]', repeat: 2 },
-      delay: 0,
-    })
-
-    setTimeout(async () => {
-      this.registerContent.set(VimRegisters.DEFAULT, {
-        content: (await this.getClipboardContent({ fullLine }))?.content ?? ('' as ClipboardContent),
-        type: fullLine ? CopyTypes.FULL_LINE : CopyTypes.TEXT,
-      })
-    })
-
-    return new Promise((resolve) => setTimeout(resolve, 0))
+  public copyText = async ({ fullLine = false }: { fullLine?: boolean } = {}) => {
+    DocsInteractions.copy()
+    const content = await this.getClipboardContent({ fullLine })
+    if (content !== null) this.registerContent.set(VimRegisters.DEFAULT, content)
+    return content
   }
 }

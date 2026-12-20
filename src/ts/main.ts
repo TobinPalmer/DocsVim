@@ -6,6 +6,7 @@ import Statusline from './vim/Statusline'
 import Vim from './vim/Vim'
 import VimBuffer from './vim/VimBuffer'
 import Macro from './vim/Macro'
+import { VimMode } from './types/vimTypes'
 
 export const VIM = {
   isMac: navigator.userAgent.includes('MAC') || navigator.platform.toUpperCase().includes('MAC'),
@@ -23,16 +24,5 @@ export const VIM = {
   } as const,
 } as const
 
-VIM.Statusline.update()
-
-const START_DELAY = 0
-
-setTimeout(() => {
-  // test(['home', 'jump', 'color', 'style', 'paste'])
-  // docsTest(['paste'])
-}, START_DELAY)
-
-// VIM.motion.feedkey('normal')
-// VIM.motion.feedkey('d')
-// VIM.motion.feedkey('i')
-// VIM.motion.feedkey('w')
+// Match the initial insertion caret to the initial logical mode.
+VIM.Vim.mode = VimMode.INSERT
